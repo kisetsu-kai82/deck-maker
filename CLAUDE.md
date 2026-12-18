@@ -121,3 +121,8 @@ python main.py analyze "My Deck"
 - 詳細仕様: `SPEC.md`
 - 作業ログ: `HISTORY.md`
 - 検索ロジック参考元: `C:\develop\mtg`（`services/scryfall_client.py`, `services/search_service.py`）
+
+## 取り込み方（ブランチ運用）
+
+- 取り込みは **PR**（GitHub: `kisetsu-kai82/deck-maker`）。M 以上の作業はブランチを切り、PR で差分を確認してからマージする
+- S（自明・数行）は main に直接コミットしてよい。詳細は全体 CLAUDE.md の「ブランチ運用」を参照
