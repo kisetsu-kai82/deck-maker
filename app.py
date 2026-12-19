@@ -74,10 +74,14 @@ def _build_flat_deck(deck) -> list[dict]:
     """カードのcountを展開してシャッフル可能なflatリストを作る。
     例: 4x Lightning Bolt → [{name:..., ...}, ×4]
     各カードを独立した dict オブジェクトとして生成することで is 比較が正常動作する。
+    シム開始時にoracle_textを一括読み込みし、land_info / spell_effects / cycling を
+    pre-compute しておくことで、シム中のファイルI/Oとregexパースをゼロにする。
     """
     import random
     flat = []
     for card in deck.list_cards():
+        oracle_text = _load_oracle_text(card.name)
+        is_land = "Land" in card.type_line
         entry = {
             "name": card.name,
             "display": card.display_name(),
@@ -86,7 +90,12 @@ def _build_flat_deck(deck) -> list[dict]:
             "type": primary_type(card.type_line),
             "type_line": card.type_line,
             "produced_mana": card.produced_mana or [],
-            "oracle_text": _load_oracle_text(card.name),
+            "oracle_text": oracle_text,
+            # pre-computed: シム中はこれらを参照してregex呼び出しをしない
+            "land_info": _classify_land(oracle_text) if is_land else None,
+            "spell_effects": [] if is_land else _detect_hand_effects(oracle_text),
+            "has_haste": "haste" in oracle_text.lower(),
+            "cycling": _detect_cycling(oracle_text),
         }
         flat.extend([dict(entry) for _ in range(card.count)])
     random.shuffle(flat)
@@ -212,7 +221,7 @@ def _is_summoning_sick(perm: dict, turn: int) -> bool:
     """
     if "Creature" not in perm.get("type_line", ""):
         return False
-    if "haste" in perm.get("oracle_text", "").lower():
+    if perm.get("has_haste", False):
         return False
     return perm.get("entered_turn", -1) == turn
 
@@ -223,6 +232,12 @@ def _fetch_filter(oracle_text: str) -> str:
     """
     m = re.search(r'search your library for (?:a |an )?([\w\s]+?) card', oracle_text.lower())
     return m.group(1).strip() if m else ""
+
+
+def _detect_cycling(oracle_text: str) -> dict | None:
+    """サイクリング効果を検出する。"""
+    m = re.search(r'cycling (\{[^}]+\})', oracle_text.lower())
+    return {"cost": m.group(1)} if m else None
 
 
 def _classify_land(oracle_text: str) -> dict:
@@ -236,7 +251,7 @@ def _classify_land(oracle_text: str) -> dict:
 
     # フェッチランド (sacrifice → search library → put on battlefield)
     if "sacrifice" in t and "search your library for" in t and "put it onto the battlefield" in t:
-        return {"type": "fetch"}
+        return {"type": "fetch", "fetch_filter": _fetch_filter(oracle_text)}
 
     # ショックランド ("you may pay 2 life. if you don't, it enters tapped")
     if "you may pay 2 life" in t and "if you don't, it enters tapped" in t:
@@ -1244,7 +1259,7 @@ with tab_simulate:
             else:
                 _new_battlefield = list(_battlefield)
                 _new_graveyard = list(_graveyard) + [card]
-            _effs = _detect_hand_effects(card.get("oracle_text", ""))
+            _effs = card.get("spell_effects", [])
             _new_library = list(_library)
             _new_drawn = _drawn if any(c is _drawn for c in _new_hand) else None
             for _e in _effs:
@@ -1324,7 +1339,7 @@ with tab_simulate:
             st.session_state._sim_hand = _new_hand
             st.session_state._sim_lands_played = _lands_played + 1
             st.session_state._sim_graveyard = list(_graveyard) + [card]
-            _filt = _fetch_filter(card.get("oracle_text", ""))
+            _filt = (card.get("land_info") or {}).get("fetch_filter", "")
             st.session_state._sim_pending_effects = list(_pending) + [{"type": "fetch", "filter": _filt}]
             st.rerun()
 
@@ -1630,7 +1645,7 @@ with tab_simulate:
                             _nl = [c for c in _library if c is not _fc]
                             random.shuffle(_nl)
                             # フェッチで場に出た土地のエントリー効果を確認
-                            _fc_linfo = _classify_land(_fc.get("oracle_text", ""))
+                            _fc_linfo = _fc.get("land_info") or {"type": "normal"}
                             _fc_ltype = _fc_linfo["type"]
                             if _fc_ltype == "scry_land":
                                 _sc_ex = [_nl.pop(0) for _ in range(_fc_linfo.get("scry", 1)) if _nl]
@@ -1732,8 +1747,7 @@ with tab_simulate:
             elif card["type"] == "Land":
                 # ── 土地：プレイ（種別判定付き）─────────────────────────
                 if _lands_played < 1:
-                    _oracle = card.get("oracle_text", "")
-                    _linfo  = _classify_land(_oracle)
+                    _linfo  = card.get("land_info") or {"type": "normal"}
                     _ltype  = _linfo["type"]
                     _other_lands = len([c for c in _battlefield if c.get("type") == "Land"])
                     _basic_lands = sum(1 for c in _battlefield if "Basic" in c.get("type_line", "") and c.get("type") == "Land")
@@ -1831,7 +1845,23 @@ with tab_simulate:
                             else:
                                 _play_land(card, tapped=_enters_tapped)
                 else:
-                    row[4].write("(プレイ済)")
+                    if card.get("cycling"):
+                        if row[4].button("♻️ サイクリング", key=f"cycle_land_{i}_{card['name']}", help=f"サイクリング {card['cycling']['cost']}"):
+                            _new_hand = [c for c in _hand if c is not card]
+                            _new_graveyard = list(_graveyard) + [card]
+                            _new_library = list(_library)
+                            _new_drawn = _drawn if any(c is _drawn for c in _new_hand) else None
+                            if _new_library:
+                                _d = _new_library.pop(0)
+                                _new_hand.append(_d)
+                                _new_drawn = _d
+                            st.session_state._sim_hand = _new_hand
+                            st.session_state._sim_graveyard = _new_graveyard
+                            st.session_state._sim_library = _new_library
+                            st.session_state._sim_drawn = _new_drawn
+                            st.rerun()
+                    else:
+                        row[4].write("(プレイ済)")
 
             else:
                 # ── スペル：唱える ───────────────────────────────────────
@@ -1841,11 +1871,30 @@ with tab_simulate:
                     for i, t in enumerate(_tapped)
                 ]
                 _tap_indices, _pool_after = _compute_tapping(_battlefield, _virtual_tapped, card["mana_cost"], _mana_pool)
-                _c_cast, _c_alt = row[4].columns(2)
+                _has_cyc = bool(card.get("cycling"))
+                if _has_cyc:
+                    _c_cast, _c_alt, _c_cyc = row[4].columns(3)
+                else:
+                    _c_cast, _c_alt = row[4].columns(2)
+                    _c_cyc = None
                 if _c_cast.button("✨ 唱える", key=f"cast_{i}_{card['name']}", disabled=(_tap_indices is None)):
                     _execute_cast(card, _tap_indices, _pool_after)
                 if _c_alt.button("🪄 代替", key=f"altcast_{i}_{card['name']}"):
                     st.session_state._sim_alt_cast_card = card
+                    st.rerun()
+                if _c_cyc is not None and _c_cyc.button("♻️", key=f"cycle_{i}_{card['name']}", help=f"サイクリング {card['cycling']['cost']}"):
+                    _new_hand = [c for c in _hand if c is not card]
+                    _new_graveyard = list(_graveyard) + [card]
+                    _new_library = list(_library)
+                    _new_drawn = _drawn if any(c is _drawn for c in _new_hand) else None
+                    if _new_library:
+                        _d = _new_library.pop(0)
+                        _new_hand.append(_d)
+                        _new_drawn = _d
+                    st.session_state._sim_hand = _new_hand
+                    st.session_state._sim_graveyard = _new_graveyard
+                    st.session_state._sim_library = _new_library
+                    st.session_state._sim_drawn = _new_drawn
                     st.rerun()
 
         st.divider()
